@@ -1,0 +1,55 @@
+[package]
+name = "droidport"
+version = "0.2.0"
+edition = "2024"
+description = "An Android phone and Android apps on any Windows PC"
+license = "Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+# One program: windowed `Droidport.exe` (published under that name), which installs itself and
+# makes its own command-line twin (`droidport` in terminals).
+[[bin]]
+name = "droidport"
+path = "src/bin/droidport.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22"
+futures-util = "0.3.34"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
+prost = "0.14.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream", "system-proxy"] }
+roxmltree = "0.21.2"
+rsa = { version = "0.10", features = ["pkcs1v15", "sha1"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+svgtypes = "0.16.2"
+tiny-skia = "0.12.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "process"] }
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_UI_Input_Pointer", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Shell_Common", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Console", "Win32_Security", "Win32_System_Ole", "Win32_System_DataExchange", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Dxgi_Common", "Win32_Storage_EnhancedStorage", "Win32_UI_Controls", "Win32_System_Power", "Win32_System_Environment", "Win32_Globalization", "Win32_Graphics_DirectComposition", "Win32_Storage_Xps", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_SystemServices", "Win32_System_Shutdown", "Win32_System_Recovery", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints"] }
+windows-numerics = "0.101"
+windows-registry = "0.6"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3.3.0"
+tonic-prost-build = "0.14.9"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+panic = "abort"
+
+# Keep the frame pump fast even in debug builds.
+[profile.dev.package."*"]
+opt-level = 2

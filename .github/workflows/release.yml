@@ -1,0 +1,193 @@
+name: Release Droidport.exe
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<version> from apps/Cargo.toml)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (x86_64-pc-windows-gnu)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps -> target"
+          shared-key: droidport-windows-gnu
+
+      - name: Locate windres (for Windows icon, manifest, and version resources)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Get-Command windres -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            'C:\msys64\mingw64\bin\windres.exe',
+            'C:\mingw64\bin\windres.exe',
+            'C:\ProgramData\mingw64\mingw64\bin\windres.exe'
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+
+          $windres = $candidates | Select-Object -First 1
+          if (-not $windres -and (Test-Path -LiteralPath 'C:\msys64\usr\bin\pacman.exe')) {
+            Write-Host 'windres not found; installing mingw-w64-x86_64-binutils via MSYS2...'
+            & 'C:\msys64\usr\bin\pacman.exe' -Sy --noconfirm --needed mingw-w64-x86_64-binutils
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath 'C:\msys64\mingw64\bin\windres.exe') {
+              $windres = 'C:\msys64\mingw64\bin\windres.exe'
+            }
+          }
+          if (-not $windres) {
+            throw 'windres.exe not found; cannot embed icon, manifest, and version resources into Droidport.exe.'
+          }
+
+          Write-Host "Using windres: $windres"
+          & $windres --version | Select-Object -First 2
+          "WINDRES=$windres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -LiteralPath 'apps\Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Could not parse version from apps/Cargo.toml'
+          }
+          $crateVersion = $Matches[1]
+
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
+            if ($tag -ne "v$crateVersion" -and $tag -notlike "v$crateVersion-*") {
+              Write-Warning "Git tag '$tag' does not match apps/Cargo.toml version 'v$crateVersion'."
+            }
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$crateVersion"
+          }
+
+          $isPrerelease = ($env:INPUT_PRERELEASE -eq 'true') -or ($tag -match '-')
+          Write-Host "Release tag: $tag (crate version: $crateVersion, prerelease: $isPrerelease)"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$crateVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run unit tests
+        working-directory: apps
+        run: cargo test --lib --locked
+
+      - name: Build release Droidport.exe
+        working-directory: apps
+        run: cargo build --release --locked
+
+      - name: Package & verify Droidport.exe
+        id: pkg
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path 'release' -Force | Out-Null
+          Copy-Item -LiteralPath 'apps\target\release\droidport.exe' -Destination 'release\Droidport.exe' -Force
+
+          $exe = Get-Item -LiteralPath 'release\Droidport.exe'
+          $vi = $exe.VersionInfo
+          $sizeMb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Host "Artifact: $($exe.Name) ($sizeMb MB)"
+          Write-Host "ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion) FileDescription=$($vi.FileDescription)"
+          if ($vi.ProductName -ne 'Droidport' -or [string]::IsNullOrWhiteSpace($vi.FileVersion)) {
+            throw 'Embedded Windows version resources are missing from Droidport.exe.'
+          }
+
+          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Droidport.exe" | Set-Content -LiteralPath 'release\Droidport.exe.sha256' -Encoding ascii
+          Write-Host "SHA-256: $hash"
+
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size_mb=$sizeMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Droidport-${{ steps.meta.outputs.tag }}-windows-x64
+          path: |
+            release/Droidport.exe
+            release/Droidport.exe.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          EXE_SHA256: ${{ steps.pkg.outputs.sha256 }}
+          EXE_SIZE_MB: ${{ steps.pkg.outputs.size_mb }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $prerelease = $env:RELEASE_PRERELEASE -eq 'true'
+
+          $notes = @(
+            "## Droidport $tag (Windows x64)",
+            "",
+            "Single-file installer & app — download **Droidport.exe** and open it.",
+            "",
+            "- **Size:** $env:EXE_SIZE_MB MB",
+            "- **SHA-256:** ``$env:EXE_SHA256``",
+            "- **Unattended install:** ``Droidport.exe --install --quiet``",
+            "- **Unattended uninstall:** ``Droidport.exe --uninstall --quiet``"
+          ) -join "`n"
+
+          & gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Updating existing release $tag..."
+            gh release upload $tag 'release\Droidport.exe' 'release\Droidport.exe.sha256' --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Creating release $tag..."
+            $ghArgs = @(
+              'release', 'create', $tag,
+              'release\Droidport.exe', 'release\Droidport.exe.sha256',
+              '--target', $env:GITHUB_SHA,
+              '--title', "Droidport $tag",
+              '--notes', $notes,
+              '--generate-notes'
+            )
+            if ($prerelease) {
+              $ghArgs += '--prerelease'
+            }
+            & gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

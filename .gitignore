@@ -1,0 +1,25 @@
+# Rust build outputs
+target/
+**/target/
+
+# Local release/distribution outputs
+dist/
+**/dist/
+*.exe
+*.pdb
+
+# Resumable download partials & logs
+*.part
+*.part.json
+*.log
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+

@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - ".github/workflows/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (Windows x64 GNU)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (x86_64-pc-windows-gnu)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps -> target"
+          shared-key: droidport-windows-gnu
+
+      - name: Locate windres
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Get-Command windres -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            'C:\msys64\mingw64\bin\windres.exe',
+            'C:\mingw64\bin\windres.exe',
+            'C:\ProgramData\mingw64\mingw64\bin\windres.exe'
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+
+          $windres = $candidates | Select-Object -First 1
+          if (-not $windres -and (Test-Path -LiteralPath 'C:\msys64\usr\bin\pacman.exe')) {
+            & 'C:\msys64\usr\bin\pacman.exe' -Sy --noconfirm --needed mingw-w64-x86_64-binutils
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath 'C:\msys64\mingw64\bin\windres.exe') {
+              $windres = 'C:\msys64\mingw64\bin\windres.exe'
+            }
+          }
+          if (-not $windres) {
+            throw 'windres.exe not found'
+          }
+          "WINDRES=$windres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run unit tests
+        working-directory: apps
+        run: cargo test --lib --locked
+
+      - name: Build release binary & examples
+        working-directory: apps
+        run: cargo build --release --bins --examples --locked
+
+      - name: Verify embedded Windows resources
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vi = (Get-Item -LiteralPath 'apps\target\release\droidport.exe').VersionInfo
+          Write-Host "ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion)"
+          if ($vi.ProductName -ne 'Droidport' -or [string]::IsNullOrWhiteSpace($vi.FileVersion)) {
+            throw 'Embedded Windows version resources are missing from droidport.exe.'
+          }
