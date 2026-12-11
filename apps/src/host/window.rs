@@ -123,6 +123,21 @@ pub(super) fn refit(presenter: &mut Option<Presenter>, hwnd: HWND, dest: Option<
     }
 }
 
+/// Re-fits the presenter's last image to `dest` with `turns` rotation, without clearing to black.
+pub(super) fn refit_with_turns(presenter: &mut Option<Presenter>, hwnd: HWND, dest: Option<RECT>, turns: u8) {
+    if let Some(p) = presenter.as_mut() {
+        p.set_dest(dest);
+        p.set_turns(turns);
+    }
+    match presenter.as_mut() {
+        Some(Presenter::Composition(s)) => {
+            let _ = with_gpu(|gpu| s.fit(gpu, hwnd));
+        }
+        Some(Presenter::Gdi(g)) => g.repaint(hwnd),
+        None => {}
+    }
+}
+
 /// Removes the shown image so the window's own painting is visible.
 pub(super) fn clear(presenter: &mut Option<Presenter>) {
     match presenter.as_mut() {

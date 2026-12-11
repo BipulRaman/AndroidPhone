@@ -104,6 +104,48 @@ impl FrameShared {
     }
 }
 
+/// Captures one full frame of `display` over gRPC without touching the shared-memory stream.
+pub async fn fetch_frame(mut ctl: Ctl, display: u32) -> Option<Frame> {
+    let req = ImageFormat {
+        format: ImgFormat::Rgba8888 as i32,
+        display,
+        width: 0,
+        height: 0,
+        transport: None,
+        ..Default::default()
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(3), ctl.get_screenshot(req)).await.ok()?.ok()?;
+    let img = resp.into_inner();
+    let f = img.format?;
+    if f.width == 0 || f.height == 0 || f.width > MAX_DIM || f.height > MAX_DIM {
+        return None;
+    }
+    let bytes = (f.width as usize) * (f.height as usize) * 4;
+    if img.image.len() < bytes {
+        return None;
+    }
+    let mut data = img.image;
+    data.truncate(bytes);
+    Some(Frame { data, w: f.width, h: f.height })
+}
+
+/// Captures a frame, retrying briefly if Android is mid-transition and yields an all-black buffer.
+pub async fn fetch_settled_frame(ctl: Ctl, display: u32) -> Option<Frame> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        if let Some(frame) = fetch_frame(ctl.clone(), display).await {
+            if !frame.is_blank() {
+                return Some(frame);
+            }
+            last = Some(frame);
+        }
+    }
+    last
+}
+
 pub fn spawn_pump(ctl: Ctl, display: u32, w: u32, h: u32, shared: Arc<FrameShared>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let t0 = std::time::Instant::now();

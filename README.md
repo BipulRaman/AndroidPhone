@@ -70,8 +70,8 @@ PC, and `droidport setup [--accept-licenses]` downloads Android and boots it onc
 |---|---|---|
 | Windows | 64-bit Windows 10 1809 or Windows 11, on an x64 (Intel/AMD) CPU | Windows 11 |
 | Virtualization | VT-x / AMD-V on in firmware; Windows Hypervisor Platform (setup turns it on) | |
-| Memory | 8 GB (the phone gets 2–3 GB) | 16 GB or more (the phone gets 4 GB; adjustable) |
-| Disk | about 16 GB free | 25 GB or more on an SSD |
+| Memory | 8 GB (the phone gets 2–3 GB) | 16 GB or more (the phone gets 8 GB; adjustable) |
+| Disk | about 20 GB free | 30 GB or more on an SSD |
 | Graphics | none needed (CPU rendering fallback) | any DirectX 11 GPU |
 | Network | for the one-time download | |
 
@@ -80,7 +80,7 @@ on ARM and 32-bit Windows can't run the Android VM; `droidport doctor` says so a
 why.
 
 **Disk use:** emulator ≈ 1.1 GB, Android 17 image ≈ 2.6 GB, the phone's storage (sparse: it
-grows as the phone fills up), and a saved state as large as the phone's memory (4 GB by
+grows as the phone fills up), and a saved state as large as the phone's memory (8 GB by
 default).
 
 ## Measured on the development PC

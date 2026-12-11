@@ -167,12 +167,11 @@ pub struct Broker {
     phone_kept_on: AtomicBool,
     /// Android's main-display rotation as last seen (quarter turns).
     phone_turns: std::sync::atomic::AtomicU8,
-    /// The home screen has been allowed to turn (checked once per session, on the first landscape).
-    home_rotation: AtomicBool,
     /// Mouse wheel input not yet sent, per Android display (sends are coalesced while one runs).
     scrolls: std::sync::Mutex<HashMap<i32, ScrollAcc>>,
-    /// One phone density change at a time.
-    density: tokio::sync::Mutex<()>,
+    /// Serializes Display 0 configuration (attach orientation sync, rotations, and density changes)
+    /// so overlapping `wm` transitions cannot race or wedge Android's WindowManager.
+    display_cfg: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -200,6 +199,111 @@ fn parse_density(out: &str) -> (Option<u32>, Option<u32>) {
         out.lines().find_map(|l| l.trim().strip_prefix(label).and_then(|v| v.trim().parse::<u32>().ok()))
     };
     (get("Physical density:"), get("Override density:"))
+}
+
+/// Extracts Display 0's current rotation (`0..=3`) from `dumpsys window displays` output,
+/// scoped to `Display: mDisplayId=0` so secondary app displays cannot rotate the phone window.
+fn parse_display0_rotation(out: &str) -> Option<u8> {
+    fn parse_token(val: &str) -> Option<u8> {
+        match val {
+            "0" | "ROTATION_0" => Some(0),
+            "1" | "ROTATION_90" => Some(1),
+            "2" | "ROTATION_180" => Some(2),
+            "3" | "ROTATION_270" => Some(3),
+            _ => None,
+        }
+    }
+    fn line_rotation(line: &str) -> Option<u8> {
+        for tok in line.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("mRotation=") {
+                let val = rest.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                if let Some(r) = parse_token(val) {
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+
+    let mut saw_display_header = false;
+    let mut in_display0 = false;
+    for line in out.lines() {
+        if let Some(pos) = line.find("Display: mDisplayId=") {
+            let id_str: String = line[pos + "Display: mDisplayId=".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(id) = id_str.parse::<u32>() {
+                saw_display_header = true;
+                if in_display0 && id != 0 {
+                    break;
+                }
+                in_display0 = id == 0;
+            }
+        }
+        if in_display0 {
+            if let Some(r) = line_rotation(line) {
+                return Some(r);
+            }
+        }
+    }
+    if !saw_display_header {
+        for line in out.lines() {
+            if let Some(r) = line_rotation(line) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+async fn read_display0_rotation(adb: &crate::adb::Adb) -> Option<u8> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        adb.sh("dumpsys window displays | grep -E 'Display: mDisplayId=|mRotation='"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    parse_display0_rotation(&out)
+}
+
+/// Locks Display 0 to `want` (disabling sensor auto-rotation) and waits briefly for WindowManager
+/// to commit the new orientation. Returns the actual rotation observed.
+async fn apply_display0_rotation(adb: &crate::adb::Adb, want: u8) -> u8 {
+    let want = want % 4;
+    let cur = read_display0_rotation(adb).await;
+    let cmd = format!(
+        "settings put system accelerometer_rotation 0; wm set-ignore-orientation-request true; wm fixed-to-user-rotation -d 0 enabled; wm user-rotation -d 0 lock {want}"
+    );
+    match tokio::time::timeout(Duration::from_secs(6), adb.sh(&cmd)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            warn!("rotating the phone: {e:#}");
+            return cur.unwrap_or(0);
+        }
+        Err(_) => {
+            warn!("rotating the phone: timed out");
+            return cur.unwrap_or(0);
+        }
+    }
+    if cur == Some(want) {
+        return want;
+    }
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    let mut actual = cur;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Some(r) = read_display0_rotation(adb).await {
+            actual = Some(r);
+            if r == want {
+                // Give SurfaceFlinger a vsync window to finish composing the rotated frame.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                return r;
+            }
+        }
+    }
+    actual.unwrap_or(want)
 }
 
 /// The phone window and the frame stream of Android's main display feeding it.
@@ -267,9 +371,8 @@ impl Broker {
             phone_open: AtomicBool::new(false),
             phone_kept_on: AtomicBool::new(false),
             phone_turns: std::sync::atomic::AtomicU8::new(0),
-            home_rotation: AtomicBool::new(false),
             scrolls: std::sync::Mutex::new(HashMap::new()),
-            density: tokio::sync::Mutex::new(()),
+            display_cfg: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -984,7 +1087,15 @@ impl Broker {
 
     async fn hibernate_vm(&self, rt: Option<vm::Runtime>) -> Result<f64> {
         let vm = match rt {
-            Some(rt) => rt.vm,
+            Some(rt) => {
+                if !vm::window_healthy(&rt.adb).await {
+                    warn!("stopping an unresponsive Android VM without saving it");
+                    vm::terminate(&rt.vm).await;
+                    vm::discard_quickboot_snapshot();
+                    return Ok(0.0);
+                }
+                rt.vm
+            }
             None => {
                 // A VM this broker never got working (e.g. a failed start): save it only if it is
                 // healthy, so a broken state never becomes the next quickboot snapshot.
@@ -1139,7 +1250,7 @@ impl Broker {
             }
         };
         let power = match self.runtime.try_lock() {
-            Ok(g) if g.is_some() => phone::Power::On,
+            Ok(g) if g.is_some() => phone::Power::Starting("Connecting to phone…".into()),
             Ok(_) => phone::Power::Off,
             Err(_) => phone::Power::Starting("Android is starting…".into()),
         };
@@ -1161,59 +1272,64 @@ impl Broker {
         self.phone_attach().await;
     }
 
-    /// Streams Android's main display into the phone window (when both exist).
+    /// Streams Android's main display into the phone window (when both exist). Aligns Display 0's
+    /// rotation and captures an initial frame before showing frames, preventing startup
+    /// auto-rotation, sideways frames, and black screens.
     async fn phone_attach(&self) {
-        let Some(rt) = self.runtime.lock().await.clone() else { return };
-        let mut p = self.phone.lock().await;
-        let (Some(h), Some(frames)) = (p.hwnd, p.frames.clone()) else { return };
+        let _cfg = self.display_cfg.lock().await;
+        let Some(rt) = self.runtime.lock().await.clone() else {
+            if let Some(h) = self.phone.lock().await.hwnd {
+                ui::post(move || phone::set_power(h, phone::Power::Off));
+            }
+            return;
+        };
         let pid = rt.vm.disc.pid;
-        if !p.pump.as_ref().is_some_and(|(owner, j)| *owner == pid && !j.is_finished()) {
+        let h = {
+            let p = self.phone.lock().await;
+            let (Some(h), Some(_)) = (p.hwnd, p.frames.as_ref()) else { return };
+            if p.pump.as_ref().is_some_and(|(owner, j)| *owner == pid && !j.is_finished()) {
+                return;
+            }
+            h
+        };
+        let want = self.phone_turns.load(Ordering::SeqCst);
+        let actual = apply_display0_rotation(&rt.adb, want).await;
+        self.phone_turns.store(actual, Ordering::SeqCst);
+        let initial = frames::fetch_settled_frame(rt.vm.grpc.ctl.clone(), 0).await;
+        if !self.runtime.lock().await.as_ref().is_some_and(|cur| cur.vm.disc.pid == pid) {
+            return;
+        }
+        {
+            let mut p = self.phone.lock().await;
+            let (Some(cur_h), Some(frames)) = (p.hwnd, p.frames.clone()) else { return };
+            if cur_h != h {
+                return;
+            }
             if let Some((_, j)) = p.pump.take() {
                 j.abort();
             }
             // 0x0: Android's own resolution and orientation, unscaled.
             p.pump = Some((pid, frames::spawn_pump(rt.vm.grpc.ctl.clone(), 0, 0, 0, frames)));
         }
-        drop(p);
-        ui::post(move || phone::set_power(h, phone::Power::On));
-        self.sync_phone_rotation(&rt.adb).await;
+        ui::post(move || phone::attach_ready(h, actual, initial));
     }
 
-    /// Reads Android's main-display rotation and turns the phone window to match (Android can
-    /// also be turned from its own quick settings).
-    async fn sync_phone_rotation(&self, adb: &crate::adb::Adb) {
-        let out = adb.sh("dumpsys window displays | grep -m1 -oE 'mRotation=[0-9]'").await.unwrap_or_default();
-        let Some(turns) = out.trim().strip_prefix("mRotation=").and_then(|v| v.parse::<u8>().ok()) else { return };
-        self.phone_turns.store(turns, Ordering::SeqCst);
-        if let Some(h) = self.phone.lock().await.hwnd {
-            ui::post(move || phone::set_rotation(h, turns));
-        }
-    }
-
-    /// Turns the phone: Android's main display rotates (apps that insist on another orientation
-    /// are letterboxed). A window that turned itself on click is unaffected; one that didn't (a
-    /// command-line request) turns now, and it turns back if Android refuses.
+    /// Turns the phone: rotates Android's main display, waits for WindowManager to commit, fetches
+    /// a settled frame, and atomically updates the phone window.
     async fn phone_rotate(&self, turns: u8) {
-        let Some(rt) = self.runtime.lock().await.clone() else { return };
-        let turns = turns % 4;
-        let mut cmd = String::new();
-        if turns % 2 == 1 && !self.home_rotation.swap(true, Ordering::SeqCst) {
-            // Without this the home screen stays portrait, squeezed into the middle. (Normally
-            // done after boot already; then this returns at once.)
-            vm::allow_home_rotation(&rt.adb).await;
-        }
-        cmd.push_str(&format!("wm fixed-to-user-rotation -d 0 enabled; wm user-rotation -d 0 lock {turns}"));
-        match rt.adb.sh(&cmd).await {
-            Ok(_) => {
-                self.phone_turns.store(turns, Ordering::SeqCst);
-                if let Some(h) = self.phone.lock().await.hwnd {
-                    ui::post(move || phone::set_rotation(h, turns));
-                }
+        let _cfg = self.display_cfg.lock().await;
+        let Some(rt) = self.runtime.lock().await.clone() else {
+            let cur = self.phone_turns.load(Ordering::SeqCst);
+            if let Some(h) = self.phone.lock().await.hwnd {
+                ui::post(move || phone::complete_rotation(h, cur, None));
             }
-            Err(e) => {
-                warn!("rotating the phone: {e:#}");
-                self.sync_phone_rotation(&rt.adb).await;
-            }
+            return;
+        };
+        let actual = apply_display0_rotation(&rt.adb, turns).await;
+        self.phone_turns.store(actual, Ordering::SeqCst);
+        let fresh = frames::fetch_settled_frame(rt.vm.grpc.ctl.clone(), 0).await;
+        if let Some(h) = self.phone.lock().await.hwnd {
+            ui::post(move || phone::complete_rotation(h, actual, fresh));
         }
     }
 
@@ -1238,18 +1354,23 @@ impl Broker {
 
     /// Sets the phone's density for its current window size (see `phone_density`).
     async fn phone_zoom(&self, zoom: f32) {
-        let _one = self.density.lock().await;
+        let _cfg = self.display_cfg.lock().await;
         let Some(rt) = self.runtime.lock().await.clone() else { return };
-        let out = rt.adb.sh("wm density -d 0").await.unwrap_or_default();
+        let out = tokio::time::timeout(Duration::from_secs(5), rt.adb.sh("wm density -d 0"))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         let (Some(physical), current) = parse_density(&out) else { return };
         let want = phone_density(physical, zoom);
         if current.unwrap_or(physical) == want {
             return;
         }
         let cmd = if want == physical { "wm density reset -d 0".to_string() } else { format!("wm density {want} -d 0") };
-        match rt.adb.sh(&cmd).await {
-            Ok(_) => info!("phone density {want} (screen shown at {zoom:.2}x its default size)"),
-            Err(e) => warn!("phone density: {e:#}"),
+        match tokio::time::timeout(Duration::from_secs(5), rt.adb.sh(&cmd)).await {
+            Ok(Ok(_)) => info!("phone density {want} (screen shown at {zoom:.2}x its default size)"),
+            Ok(Err(e)) => warn!("phone density: {e:#}"),
+            Err(_) => warn!("phone density: timed out"),
         }
     }
 
@@ -2280,7 +2401,7 @@ pub fn run(first: Option<Request>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_density, phone_density};
+    use super::{parse_density, parse_display0_rotation, phone_density};
 
     #[test]
     fn phone_density_keeps_icons_their_default_size() {
@@ -2298,5 +2419,36 @@ mod tests {
         assert_eq!(parse_density("Physical density: 320\n"), (Some(320), None));
         assert_eq!(parse_density("Physical density: 320\r\nOverride density: 160\r\n"), (Some(320), Some(160)));
         assert_eq!(parse_density(""), (None, None));
+    }
+
+    #[test]
+    fn parses_display0_rotation_and_ignores_other_displays_and_fields() {
+        // Display 2 appears before Display 0, and Display 0 lists mLandscapeRotation first.
+        let dump = "\
+  Display: mDisplayId=2 (organized)
+    mRotation=ROTATION_90
+  Display: mDisplayId=0 (organized)
+    mLandscapeRotation=ROTATION_90 mSeascapeRotation=ROTATION_270
+    mRotation=0 mLastOrientation=-1
+";
+        assert_eq!(parse_display0_rotation(dump), Some(0));
+
+        // Display 0 has no rotation line; must NOT fall through to Display 3.
+        let missing = "\
+  Display: mDisplayId=0 (organized)
+    mLandscapeRotation=ROTATION_90
+  Display: mDisplayId=3 (organized)
+    mRotation=1
+";
+        assert_eq!(parse_display0_rotation(missing), None);
+
+        // Symbolic ROTATION_* tokens and trailing punctuation.
+        assert_eq!(
+            parse_display0_rotation("  Display: mDisplayId=0\n    mRotation=ROTATION_270,\n"),
+            Some(3)
+        );
+        // Single-display fallback without Display header.
+        assert_eq!(parse_display0_rotation("    mRotation=ROTATION_180\n"), Some(2));
+        assert_eq!(parse_display0_rotation(""), None);
     }
 }

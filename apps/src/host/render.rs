@@ -235,11 +235,13 @@ pub fn rotate_ccw(src: &[u8], w: u32, h: u32, turns: u8, dst: &mut Vec<u8>) -> (
 /// GDI fallback: the frame is stretched into the window's redirection surface.
 #[derive(Default)]
 pub struct GdiSurface {
+    /// Unrotated BGRA frame so `set_turns` can re-orient without clearing to black.
+    src_bgra: Vec<u8>,
+    src_size: (u32, u32),
     bgra: Vec<u8>,
     size: (u32, u32),
     dest: Option<RECT>,
     turns: u8,
-    scratch: Vec<u8>,
 }
 
 impl GdiSurface {
@@ -248,17 +250,37 @@ impl GdiSurface {
         if rgba.len() < bytes || w == 0 || h == 0 {
             return;
         }
-        if self.turns % 4 == 0 {
-            rgba_to_bgra(&rgba[..bytes], &mut self.bgra);
-            self.size = (w, h);
-        } else {
-            rgba_to_bgra(&rgba[..bytes], &mut self.scratch);
-            self.size = rotate_ccw(&self.scratch, w, h, self.turns, &mut self.bgra);
-        }
+        rgba_to_bgra(&rgba[..bytes], &mut self.src_bgra);
+        self.src_size = (w, h);
+        self.rebuild_rotated();
         self.repaint(hwnd);
     }
 
+    pub fn set_turns(&mut self, turns: u8) {
+        let turns = turns % 4;
+        if self.turns == turns {
+            return;
+        }
+        self.turns = turns;
+        if self.src_size.0 > 0 && self.src_size.1 > 0 {
+            self.rebuild_rotated();
+        }
+    }
+
+    fn rebuild_rotated(&mut self) {
+        let (w, h) = self.src_size;
+        if self.turns % 4 == 0 {
+            self.bgra.clear();
+            self.bgra.extend_from_slice(&self.src_bgra);
+            self.size = (w, h);
+        } else {
+            self.size = rotate_ccw(&self.src_bgra, w, h, self.turns, &mut self.bgra);
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.src_size = (0, 0);
+        self.src_bgra.clear();
         self.size = (0, 0);
         self.bgra.clear();
     }
@@ -317,11 +339,11 @@ impl Presenter {
         }
     }
 
-    /// Counter-clockwise quarter turns for the content (takes effect with the next frame).
+    /// Counter-clockwise quarter turns for the content.
     pub fn set_turns(&mut self, turns: u8) {
         match self {
             Presenter::Composition(s) => s.turns = turns % 4,
-            Presenter::Gdi(g) => g.turns = turns % 4,
+            Presenter::Gdi(g) => g.set_turns(turns),
         }
     }
 }
@@ -355,5 +377,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gdi_surface_retains_and_rotates_frame_across_turn_changes() {
+        let mut g = super::GdiSurface::default();
+        let (w, h) = (3u32, 2u32);
+        let src: Vec<u8> = (0..(w * h) as u8).flat_map(|i| [i, 10, 20, 255]).collect();
+        super::rgba_to_bgra(&src, &mut g.src_bgra);
+        g.src_size = (w, h);
+        g.rebuild_rotated();
+        assert_eq!(g.size, (3, 2));
+
+        g.set_turns(1);
+        assert_eq!(g.size, (2, 3));
+        assert_eq!(g.bgra.len(), (w * h * 4) as usize);
+
+        g.set_turns(0);
+        assert_eq!(g.size, (3, 2));
+        assert_eq!(g.bgra, g.src_bgra);
     }
 }

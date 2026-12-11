@@ -36,11 +36,11 @@ use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use super::frames::FrameShared;
+use super::frames::{Frame, FrameShared};
 use super::gesture::{held, wheel_axes};
 use super::render::Presenter;
 use super::ui::{SendHwnd, WM_APP_FRAME};
-use super::window::{clear, refit, show_rgba};
+use super::window::{clear, refit_with_turns, show_rgba};
 use super::{UiEvent, ui_event};
 use crate::pb::ctl::{
     InputEvent, KeyboardEvent, Touch, TouchEvent, input_event::Type as Ev,
@@ -313,6 +313,10 @@ struct Phone {
     tip: HWND,
     /// Inside a move/resize drag: Android's density waits for the drop.
     in_size_move: bool,
+    /// Rotation request in flight: holds the current aligned frame until Android finishes rotating.
+    rotating: bool,
+    /// Suppresses zoom timer / intermediate refit during programmatic window reshaping.
+    suppress_zoom: bool,
     pinch: Arc<super::gesture::Pinch>,
 }
 
@@ -344,12 +348,26 @@ impl Phone {
         long / dw.max(dh).max(1) as f32
     }
 
-    /// Android's density follows the window once it settles (not during a drag).
-    fn schedule_zoom(&self, hwnd: HWND) {
-        if self.power == Power::On {
+    /// Android's density follows the window once it settles (not during a drag or rotation).
+    fn schedule_zoom(&self, hwnd: HWND, delay_ms: u32) {
+        if self.power == Power::On && !self.rotating {
             unsafe {
-                SetTimer(Some(hwnd), ZOOM_TIMER, 350, None);
+                SetTimer(Some(hwnd), ZOOM_TIMER, delay_ms, None);
             }
+        }
+    }
+
+    fn present_frame(&mut self, hwnd: HWND, frame: &Frame) {
+        if (frame.w, frame.h) != self.disp {
+            crate::info!("phone: frames now {}x{} (were {}x{})", frame.w, frame.h, self.disp.0, self.disp.1);
+            self.disp = (frame.w, frame.h);
+            invalidate(hwnd);
+        }
+        let lay = self.layout(hwnd);
+        show_rgba(&mut self.presenter, hwnd, &frame.data, frame.w, frame.h, Some(lay.screen), self.turns);
+        if !self.has_frame {
+            self.has_frame = true;
+            invalidate(hwnd);
         }
     }
 
@@ -380,10 +398,17 @@ impl Phone {
                 _ => {}
             },
             Btn::Rotate => {
+                if self.rotating {
+                    return;
+                }
                 let turns = if self.turns % 2 == 0 { 1 } else { 0 };
-                // Turn now, like the phone itself: frames Android hasn't rotated yet look like the
-                // start of its rotation animation. The broker re-syncs if Android refuses.
-                self.rotate_to(hwnd, turns);
+                // Hold the current aligned frame until Android commits the new rotation, then
+                // reshape and present the rotated frame atomically (no sideways flash or black gap).
+                self.rotating = true;
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), ZOOM_TIMER);
+                }
+                invalidate(hwnd);
                 ui_event(UiEvent::PhoneRotate { turns });
             }
             Btn::Back => self.key(KEY_BACK),
@@ -571,6 +596,7 @@ fn paint(hwnd: HWND, win: &Phone) {
             }
             let color = match b {
                 Btn::Power if win.power == Power::On => POWER_ON,
+                Btn::Rotate if win.rotating => GLYPH_DIM,
                 _ if !b.needs_power() || win.power == Power::On => GLYPH,
                 _ => GLYPH_DIM,
             };
@@ -593,6 +619,9 @@ fn paint(hwnd: HWND, win: &Phone) {
 }
 
 fn this(hwnd: HWND) -> Option<&'static mut Phone> {
+    if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return None;
+    }
     let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Phone;
     if p.is_null() { None } else { Some(unsafe { &mut *p }) }
 }
@@ -619,18 +648,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_APP_FRAME => {
                 win.frames.pending.store(false, std::sync::atomic::Ordering::Release);
                 let Some(frame) = win.frames.take() else { return LRESULT(0) };
-                if win.power == Power::On {
-                    if (frame.w, frame.h) != win.disp {
-                        crate::info!("phone: frames now {}x{} (were {}x{})", frame.w, frame.h, win.disp.0, win.disp.1);
-                        win.disp = (frame.w, frame.h);
-                        invalidate(hwnd);
-                    }
-                    let lay = win.layout(hwnd);
-                    show_rgba(&mut win.presenter, hwnd, &frame.data, frame.w, frame.h, Some(lay.screen), win.turns);
-                    if !win.has_frame {
-                        win.has_frame = true;
-                        invalidate(hwnd);
-                    }
+                if win.power == Power::On && !win.rotating {
+                    win.present_frame(hwnd, &frame);
                 }
                 win.frames.recycle(frame);
                 LRESULT(0)
@@ -642,12 +661,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SIZE => {
                 let lay = win.layout(hwnd);
-                if wp.0 as u32 != SIZE_MINIMIZED && win.has_frame {
-                    refit(&mut win.presenter, hwnd, Some(lay.screen));
+                if wp.0 as u32 != SIZE_MINIMIZED && win.has_frame && !win.suppress_zoom {
+                    refit_with_turns(&mut win.presenter, hwnd, Some(lay.screen), win.turns);
                 }
                 move_tips(win.tip, hwnd, &lay);
-                if wp.0 as u32 != SIZE_MINIMIZED && !win.in_size_move {
-                    win.schedule_zoom(hwnd);
+                if wp.0 as u32 != SIZE_MINIMIZED && !win.in_size_move && !win.suppress_zoom && !win.rotating {
+                    win.schedule_zoom(hwnd, 350);
                 }
                 invalidate(hwnd);
                 LRESULT(0)
@@ -658,12 +677,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_EXITSIZEMOVE => {
                 win.in_size_move = false;
-                win.schedule_zoom(hwnd);
+                win.schedule_zoom(hwnd, 350);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == ZOOM_TIMER => {
                 let _ = KillTimer(Some(hwnd), ZOOM_TIMER);
-                if win.power == Power::On && !IsIconic(hwnd).as_bool() {
+                if win.power == Power::On && !win.rotating && !IsIconic(hwnd).as_bool() {
                     ui_event(UiEvent::PhoneZoom { zoom: win.zoom(hwnd) });
                 }
                 LRESULT(0)
@@ -1009,6 +1028,8 @@ pub fn create(frames: Arc<FrameShared>, input: UnboundedSender<InputEvent>, powe
             closing: false,
             tip: HWND::default(),
             in_size_move: false,
+            rotating: false,
+            suppress_zoom: false,
             pinch: Arc::default(),
         });
         let hinst = GetModuleHandleW(None)?;
@@ -1060,6 +1081,10 @@ pub fn set_power(hwnd: SendHwnd, power: Power) {
         if power != Power::On {
             clear(&mut win.presenter);
             win.has_frame = false;
+            win.rotating = false;
+            unsafe {
+                let _ = KillTimer(Some(h), ZOOM_TIMER);
+            }
             if win.mouse_down {
                 win.mouse_down = false;
                 unsafe {
@@ -1071,9 +1096,21 @@ pub fn set_power(hwnd: SendHwnd, power: Power) {
         win.update_title(h);
         if win.power == Power::On {
             // Android may have been left at another density (or none yet for this window size).
-            win.schedule_zoom(h);
+            win.schedule_zoom(h, 800);
         }
         invalidate(h);
+    }
+}
+
+/// Atomically brings the phone window online at Android's aligned orientation and presents the
+/// initial frame (when available), avoiding startup auto-rotation, sideways frames, and black gaps.
+pub fn attach_ready(hwnd: SendHwnd, turns: u8, frame: Option<Frame>) {
+    let h = hwnd.get();
+    if let Some(win) = this(h) {
+        win.rotating = false;
+        win.power = Power::On;
+        win.update_title(h);
+        win.apply_rotation(h, turns, frame, true);
     }
 }
 
@@ -1086,29 +1123,31 @@ pub fn set_status(hwnd: SendHwnd, status: Option<String>) {
     }
 }
 
-/// Android's display rotation changed (or is now known): frames are shown turned to match, and
-/// the window is reshaped around the screen like a phone being turned, keeping its centre.
-pub fn set_rotation(hwnd: SendHwnd, turns: u8) {
+/// Finishes an orientation change after Android has settled at `turns`, reshaping the window
+/// around its centre and presenting `frame` (or re-fitting the last frame without clearing to black).
+pub fn complete_rotation(hwnd: SendHwnd, turns: u8, frame: Option<Frame>) {
     let h = hwnd.get();
     if let Some(win) = this(h) {
-        win.rotate_to(h, turns);
+        win.rotating = false;
+        win.apply_rotation(h, turns, frame, true);
     }
 }
 
 impl Phone {
-    fn rotate_to(&mut self, h: HWND, turns: u8) {
+    fn apply_rotation(&mut self, h: HWND, turns: u8, frame: Option<Frame>, recheck_zoom: bool) {
         let turns = turns % 4;
-        if self.turns == turns {
-            return;
+        if let Some(ref f) = frame {
+            if (f.w, f.h) != self.disp {
+                crate::info!("phone: frames now {}x{} (were {}x{})", f.w, f.h, self.disp.0, self.disp.1);
+                self.disp = (f.w, f.h);
+            }
         }
         let old = self.layout(h).screen;
         let reshape = self.turns % 2 != turns % 2;
         self.turns = turns;
         let shown = self.shown();
-        // The last frame belongs to the old orientation; the next one arrives within a moment.
-        clear(&mut self.presenter);
-        self.has_frame = false;
         unsafe {
+            let _ = KillTimer(Some(h), ZOOM_TIMER);
             if reshape && !IsZoomed(h).as_bool() && !IsIconic(h).as_bool() {
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(h, &mut wr);
@@ -1120,7 +1159,26 @@ impl Phone {
                 let (cx, cy) = ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
                 let x = (cx - w / 2).clamp(work.left, (work.right - w).max(work.left));
                 let y = (cy - wnd_h / 2).clamp(work.top, (work.bottom - wnd_h).max(work.top));
+                self.suppress_zoom = true;
                 let _ = SetWindowPos(h, None, x, y, w, wnd_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                self.suppress_zoom = false;
+            }
+        }
+        let lay = self.layout(h);
+        move_tips(self.tip, h, &lay);
+        if self.power == Power::On {
+            if let Some(frame) = frame {
+                // Drop any stale pre-rotation frame still queued in shared memory so a trailing
+                // WM_APP_FRAME cannot overwrite the freshly settled rotated frame.
+                if let Some(stale) = self.frames.take() {
+                    self.frames.recycle(stale);
+                }
+                self.present_frame(h, &frame);
+            } else if self.has_frame {
+                refit_with_turns(&mut self.presenter, h, Some(lay.screen), self.turns);
+            }
+            if recheck_zoom {
+                self.schedule_zoom(h, 800);
             }
         }
         invalidate(h);

@@ -110,10 +110,12 @@ pub fn profile_for(host: &HostInfo) -> VmProfile {
     let ram = host.total_ram_mb;
     let memory_mb = if ram < 6 * 1024 {
         2048
-    } else if ram < 12 * 1024 {
+    } else if ram < 10 * 1024 {
         3072
+    } else if ram < 14 * 1024 {
+        6144
     } else {
-        4096
+        8192
     };
     let cores = (host.logical_cpus / 2).clamp(2, 4);
     // Host GPU rendering needs a real adapter on the interactive console; RDP sessions and
@@ -318,6 +320,35 @@ pub fn plan(host: &HostInfo, store: Store) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn host_with_ram(total_ram_mb: u64) -> HostInfo {
+        HostInfo {
+            os_build: 26100,
+            os_name: "Windows 11".into(),
+            arch: Arch::X64,
+            logical_cpus: 8,
+            total_ram_mb,
+            avail_ram_mb: total_ram_mb / 2,
+            virt_firmware: true,
+            hypervisor_present: true,
+            whpx: true,
+            aehd: false,
+            gpus: vec![],
+            remote_session: false,
+            free_disk_mb: 100 * 1024,
+            sdks: vec![],
+        }
+    }
+
+    #[test]
+    fn profile_defaults_to_8gb_when_host_has_enough_ram() {
+        assert_eq!(profile_for(&host_with_ram(4 * 1024)).memory_mb, 2048);
+        assert_eq!(profile_for(&host_with_ram(8 * 1024)).memory_mb, 3072);
+        assert_eq!(profile_for(&host_with_ram(12 * 1024)).memory_mb, 6144);
+        assert_eq!(profile_for(&host_with_ram(15_600)).memory_mb, 8192, "16 GB PC with iGPU carveout");
+        assert_eq!(profile_for(&host_with_ram(16 * 1024)).memory_mb, 8192);
+        assert_eq!(profile_for(&host_with_ram(32 * 1024)).memory_mb, 8192);
+    }
 
     #[test]
     fn config_choices_fit_the_pc_and_keep_current_values() {

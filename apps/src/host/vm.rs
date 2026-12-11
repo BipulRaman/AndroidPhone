@@ -93,6 +93,17 @@ pub async fn ensure(state: &State, mut progress: impl FnMut(String)) -> Result<R
             }
             Err(e) => return Err(e).context("Android is not reachable even after a full restart"),
         };
+        if !wait_window_healthy(&adb).await {
+            if !repairing {
+                warn!("Android booted but its window service is unresponsive; restarting it with a full boot");
+                progress("Android stopped responding; restarting it…".into());
+                terminate(&vm).await;
+                discard_quickboot_snapshot();
+                repairing = true;
+                continue;
+            }
+            warn!("Android window service did not respond after a full restart");
+        }
         post_boot(&adb).await;
         let abis = adb
             .sh("getprop ro.product.cpu.abilist")
@@ -141,6 +152,27 @@ pub async fn adb_healthy(port: u16) -> bool {
     tokio::time::timeout(Duration::from_secs(3), Adb::connect(port)).await.is_ok_and(|r| r.is_ok())
 }
 
+/// Whether Android's WindowManager service answers (catches a wedged or dead `system_server`
+/// even while `adbd` stays connected).
+pub async fn window_healthy(adb: &Adb) -> bool {
+    tokio::time::timeout(Duration::from_secs(6), adb.sh("wm size -d 0"))
+        .await
+        .is_ok_and(|r| r.is_ok_and(|out| out.contains("Physical size:") || out.contains("Override size:")))
+}
+
+async fn wait_window_healthy(adb: &Adb) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if window_healthy(adb).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn connect_adb(port: u16) -> Result<Adb> {
     // One overall deadline: adbd can lag a few seconds behind "boot completed", but a hung guest
     // accepts the TCP connection and never answers the handshake, so attempts must be bounded.
@@ -167,7 +199,7 @@ async fn connect_adb(port: u16) -> Result<Adb> {
 /// shell invocation instead of one Java process per command on every start.
 async fn post_boot(adb: &Adb) {
     const MARK: &str = "debug.droidport.prepared";
-    const VERSION: &str = "6";
+    const VERSION: &str = "7";
     if adb.sh(&format!("getprop {MARK}")).await.map(|v| v.trim() == VERSION).unwrap_or(false) {
         return;
     }
@@ -179,9 +211,9 @@ async fn post_boot(adb: &Adb) {
         // Physical keyboard present: keep the on-screen keyboard out of app windows.
         "settings put secure show_ime_with_hard_keyboard 0",
         "svc power stayon true",
-        // The phone window is portrait: letterbox apps that demand landscape instead of turning
-        // the whole screen sideways, and keep the screen in the orientation the phone's rotate
-        // button chose (the launcher would otherwise force portrait).
+        // Keep Display 0 locked to the orientation Droidport chose (no sensor auto-rotation, and
+        // apps that demand landscape are letterboxed instead of turning the screen sideways).
+        "settings put system accelerometer_rotation 0",
         "wm set-ignore-orientation-request true",
         "wm fixed-to-user-rotation -d 0 enabled",
         // Open the phone on its home screen rather than the swipe-up lock screen.
@@ -207,7 +239,7 @@ const HOME_ROTATION_MARK: &str = "/data/local/tmp/.droidport-home-rotation";
 /// phone letterboxes into a narrow column. Done once per Android (a marker keeps a later choice
 /// made in the launcher's settings): directly in the launcher's preferences where root is
 /// available, otherwise by flipping the switch in its settings screen as a person would.
-pub(super) async fn allow_home_rotation(adb: &Adb) {
+async fn allow_home_rotation(adb: &Adb) {
     let done = || async { adb.sh(&format!("[ -e {HOME_ROTATION_MARK} ] && echo done")).await.unwrap_or_default().contains("done") };
     if done().await {
         return;
@@ -249,6 +281,11 @@ pub(super) async fn allow_home_rotation(adb: &Adb) {
         // Not on screen yet: scroll the settings list (sized from the dump's root).
         let (w, h) = dump_screen(&xml).unwrap_or((1080, 1920));
         let _ = adb.sh(&format!("input -d 0 swipe {} {} {} {} 300", w / 2, h * 3 / 4, w / 2, h / 4)).await;
+    }
+    if showing {
+        // We inspected the launcher's settings screen and it had no rotation toggle; record it
+        // so future boots don't keep opening settings on top of the user.
+        let _ = adb.sh(&format!("touch {HOME_ROTATION_MARK}")).await;
     }
     crate::warn!("launcher settings: no landscape / rotation switch found");
     let _ = adb.sh("input -d 0 keyevent 3").await;
